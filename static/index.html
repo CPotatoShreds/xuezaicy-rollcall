@@ -110,9 +110,7 @@ input,textarea,button{font-family:inherit}
 .fake-tab.active{color:#22b8b4}
 .fake-tab .ft-badge{position:absolute;top:-5px;left:calc(50% + 4px);background:#ee3f4d;color:#fff;font-size:10px;min-width:16px;height:16px;border-radius:9px;display:flex;align-items:center;justify-content:center;padding:0 4px}
 
-/* ===== 全屏扫码（仿官方取景页） =====
-   统一路径：getUserMedia(1080p) + 解码循环（原生 BarcodeDetector 优先，
-   全浏览器兜底 zxing-wasm 960px 降采样帧全画面解码） */
+/* ===== 全屏扫码（仿官方取景页） ===== */
 #scannerOverlay{position:fixed;top:0;bottom:0;left:0;right:0;margin:0 auto;max-width:460px;background:#111;display:none;z-index:250;overflow:hidden}
 #scannerOverlay.open{display:block}
 #scanVideo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
@@ -961,44 +959,73 @@ function parseQrContent(text) {
   return out;
 }
 
-let scanActive = false;
-let camStream = null, scanLoop = null, detectBusy = false, wasmFrameN = 0;
-let zoomSteps = null, zoomIdx = 0;
+let scanSession = null;
 let wasmCanvas = null, wasmCtx = null;
 
-// ===== zxing-wasm 解码器（自托管 zxing-cpp；旋转/反色/降采样全开） =====
+// 在等待相机权限和首帧时下载并初始化 WASM。
 let zxingMod = null, zxingLoading = null;
 function ensureZxing() {
-  if (zxingLoading) return zxingLoading;
-  zxingLoading = import('/vendor/zxing/reader.js').then(m => {
-    m.setZXingModuleOverrides({ locateFile: f => '/vendor/zxing/' + f });
+  if (zxingLoading) return;
+  zxingMod = null;
+  zxingLoading = import('/vendor/zxing/reader.js').then(async m => {
+    try {
+      await m.prepareZXingModule({
+        overrides: { locateFile: f => '/vendor/zxing/' + f },
+        fireImmediately: true,
+      });
+    } catch (err) {
+      m.purgeZXingModule();
+      throw err;
+    }
     zxingMod = m;
-    return m;
-  }).catch(() => { zxingMod = false; return false; });
-  return zxingLoading;
+  }).catch(() => {
+    zxingMod = false;
+    zxingLoading = null;
+  });
 }
 
-async function wasmDecode(video) {
-  if (!zxingMod || !zxingMod.readBarcodes || !video || video.readyState < 2) return null;
+function scanRegion(video, guide) {
+  const width = video.videoWidth, height = video.videoHeight;
+  const fullFrame = { x: 0, y: 0, width, height };
+  if (!guide) return fullFrame;
+
+  const preview = video.getBoundingClientRect();
+  const box = guide.getBoundingClientRect();
+  if (!preview.width || !preview.height || !box.width || !box.height) return fullFrame;
+  // object-fit: cover 会居中裁切，将屏幕上的取景框换算为原始视频像素。
+  const scale = Math.max(preview.width / width, preview.height / height);
+  const left = preview.left + (preview.width - width * scale) / 2;
+  const top = preview.top + (preview.height - height * scale) / 2;
+  const padding = box.width * 0.15;
+  const x = Math.max(0, Math.floor((box.left - left - padding) / scale));
+  const y = Math.max(0, Math.floor((box.top - top - padding) / scale));
+  const right = Math.min(width, Math.ceil((box.right - left + padding) / scale));
+  const bottom = Math.min(height, Math.ceil((box.bottom - top + padding) / scale));
+  if (right <= x || bottom <= y) return fullFrame;
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+async function wasmDecode(video, guide) {
   try {
-    const w = video.videoWidth, h = video.videoHeight;
-    if (!w || !h) return null;
-    // 降采样到 960px 宽：QR 模块只需约 2px 分辨率，速度提升 4 倍
-    const scale = Math.min(1, 960 / w);
-    const cw = Math.max(2, Math.round(w * scale)), ch = Math.max(2, Math.round(h * scale));
+    const { x, y, width, height } = scanRegion(video, guide);
+    if (!width || !height) return null;
+    // 保留常见 1080p 帧的细节，同时限制超高分辨率帧的处理开销。
+    const scale = Math.min(1, 1920 / Math.max(width, height));
+    const cw = Math.max(1, Math.round(width * scale));
+    const ch = Math.max(1, Math.round(height * scale));
     if (!wasmCanvas) {
       wasmCanvas = document.createElement('canvas');
       wasmCtx = wasmCanvas.getContext('2d', { willReadFrequently: true });
     }
-    if (wasmCanvas.width !== cw) { wasmCanvas.width = cw; wasmCanvas.height = ch; }
-    wasmCtx.drawImage(video, 0, 0, cw, ch);
-    // zxing-wasm 3.x 的 readBarcodes 只接受 {data,width,height} 像素输入，
-    // 不接受 canvas/video 等 DOM 元素（会抛 Invalid input type）
+    if (wasmCanvas.width !== cw) wasmCanvas.width = cw;
+    if (wasmCanvas.height !== ch) wasmCanvas.height = ch;
+    wasmCtx.drawImage(video, x, y, width, height, 0, 0, cw, ch);
     const img = wasmCtx.getImageData(0, 0, cw, ch);
     const results = await zxingMod.readBarcodes(img, {
       tryRotate: true, tryInvert: true, tryDownscale: true, tryHarder: true, formats: ['QRCode'],
+      maxNumberOfSymbols: 1,
     });
-    return (results && results.length) ? results[0].text : null;
+    return results[0]?.text;
   } catch (e) {
     return null;
   }
@@ -1010,98 +1037,130 @@ function setScanStatus(msg) {
 }
 
 function toggleScanner() {
-  if (camStream) { stopScanner(); return; }
+  if (scanSession) { stopScanner(); return; }
+  const session = scanSession = {};
   document.getElementById('scannerOverlay').classList.add('open');
   setScanStatus('正在启动相机...');
-  ensureZxing(); // 相机预热期间并行加载 wasm
-  startScanner().catch(err => {
+  ensureZxing();
+  startScanner(session).catch(err => {
+    if (scanSession !== session) return;
     showToast('无法启动相机: ' + (err && err.message || err));
     stopScanner();
   });
 }
 
-async function startScanner() {
+async function startScanner(session) {
   const stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
     audio: false,
   });
+  if (scanSession !== session) {
+    stream.getTracks().forEach(track => track.stop());
+    return;
+  }
+  session.stream = stream;
   const video = document.getElementById('scanVideo');
+  const guide = document.querySelector('#scannerOverlay .scan-frame');
   video.srcObject = stream;
   await video.play();
-  camStream = stream;
-  scanActive = true;
+  if (scanSession !== session) return;
   setScanStatus('');
+
   try {
     const track = stream.getVideoTracks()[0];
-    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    const caps = track.getCapabilities?.() || {};
+    if (caps.focusMode?.includes('continuous')) {
+      session.focusConstraint = { focusMode: 'continuous' };
+      if (track.getSettings().focusMode !== 'continuous') {
+        track.applyConstraints({ ...track.getConstraints(), advanced: [session.focusConstraint] }).catch(() => {});
+      }
+    }
     if (caps.zoom && caps.zoom.max > caps.zoom.min) {
       const z = caps.zoom;
-      zoomSteps = [z.min, Math.round(((z.min + z.max) / 2) * 10) / 10, z.max];
-      zoomIdx = 0;
+      session.zoomSteps = [z.min, Math.round(((z.min + z.max) / 2) * 10) / 10, z.max];
+      session.zoomIndex = 0;
       const btn = document.getElementById('scanZoomBtn');
       btn.style.display = 'flex';
-      btn.textContent = (Math.round((zoomSteps[0] / (z.min || 1)) * 10) / 10) + 'x';
+      btn.textContent = '1x';
     }
   } catch (e) {}
-  // 原生检测器（有 GMS 服务的安卓 Chrome 等）；无则直接 zxing-wasm
+
   let detector = null;
-  if ('BarcodeDetector' in window) {
-    try { detector = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) {}
+  if (typeof window.BarcodeDetector?.getSupportedFormats === 'function') {
+    BarcodeDetector.getSupportedFormats().then(formats => {
+      if (scanSession === session && formats.includes('qr_code')) {
+        detector = new BarcodeDetector({ formats: ['qr_code'] });
+      }
+    }).catch(() => {});
   }
-  const startedAt = Date.now();
-  let loadWarned = false, failWarned = false;
-  scanLoop = setInterval(async () => {
-    if (scanActive && !detectBusy) {
-      // 解码器加载状态可见化，避免无声失败
-      if (!failWarned && Date.now() - startedAt > 8000 && zxingMod === false) {
-        failWarned = true;
-        setScanStatus('解码器加载失败，请刷新页面重试');
-      } else if (!loadWarned && Date.now() - startedAt > 3000 && zxingMod === null) {
-        loadWarned = true;
-        setScanStatus('解码器加载中...');
-      }
-    }
-    if (!scanActive || detectBusy || video.readyState < 2) return;
-    detectBusy = true;
+
+  const accept = text => {
+    if (scanSession === session && text) onScanOk(text);
+  };
+  let nativeBusy = false;
+  async function detectNative() {
+    nativeBusy = true;
     try {
-      if (detector) {
-        const codes = await detector.detect(video);
-        if (scanActive && codes && codes.length) { onScanOk(codes[0].rawValue); return; }
-      }
-      wasmFrameN++;
-      if (zxingMod && (!detector || wasmFrameN % 2 === 0)) {
-        const text = await wasmDecode(video);
-        if (scanActive && text) onScanOk(text);
-      }
+      const codes = await detector.detect(video);
+      accept(codes[0]?.rawValue);
     } catch (e) {
-      // 个别帧不可解码，忽略
+      detector = null;
     } finally {
-      detectBusy = false;
+      nativeBusy = false;
+    }
+  }
+
+  const startedAt = Date.now();
+  let frameNumber = 0, wasmBusy = false, fullFrame = false;
+  let previousStatus = '';
+  session.timer = setInterval(async () => {
+    const elapsed = Date.now() - startedAt;
+    let status = '';
+    if (zxingMod === false && !detector) status = '解码器加载失败，请重新打开扫码或刷新页面';
+    else if (zxingMod === null && !detector && elapsed > 1500) status = '正在加载解码器...';
+    else if (elapsed > 5000) status = '请将二维码对准框内，适当调整距离并保持画面清晰';
+    if (status !== previousStatus) {
+      setScanStatus(status);
+      previousStatus = status;
+    }
+
+    if (video.readyState < 2) return;
+    if (detector && !nativeBusy) detectNative();
+    // 独立调度 WASM，原生接口出错或迟迟未返回时也能继续扫码。
+    if (!zxingMod || wasmBusy || (detector && ++frameNumber % 2 !== 0)) return;
+    wasmBusy = true;
+    try {
+      const region = fullFrame ? null : guide;
+      fullFrame = !fullFrame;
+      accept(await wasmDecode(video, region));
+    } finally {
+      wasmBusy = false;
     }
   }, 80);
 }
 
-function zoomLabel(v) {
-  const min = zoomSteps ? zoomSteps[0] : 1;
-  return (Math.round((v / (min || 1)) * 10) / 10) + 'x';
-}
-
 function cycleZoom() {
-  if (!camStream || !zoomSteps) return;
-  zoomIdx = (zoomIdx + 1) % zoomSteps.length;
-  const v = zoomSteps[zoomIdx];
-  camStream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: v }] })
-    .then(() => { document.getElementById('scanZoomBtn').textContent = zoomLabel(v); })
-    .catch(() => {});
+  const session = scanSession;
+  if (!session?.zoomSteps || session.zoomBusy) return;
+  const track = session.stream.getVideoTracks()[0];
+  const index = (session.zoomIndex + 1) % session.zoomSteps.length;
+  const zoom = session.zoomSteps[index];
+  const advanced = session.focusConstraint ? [session.focusConstraint, { zoom }] : [{ zoom }];
+  session.zoomBusy = true;
+  track.applyConstraints({ ...track.getConstraints(), advanced }).then(() => {
+    if (scanSession !== session) return;
+    session.zoomIndex = index;
+    const multiple = zoom / (session.zoomSteps[0] || 1);
+    document.getElementById('scanZoomBtn').textContent = (Math.round(multiple * 10) / 10) + 'x';
+  }).catch(() => {}).finally(() => { session.zoomBusy = false; });
 }
 
 function stopScanner() {
-  scanActive = false;
-  if (scanLoop) { clearInterval(scanLoop); scanLoop = null; }
-  if (camStream) {
-    camStream.getTracks().forEach(t => t.stop());
-    camStream = null;
-    zoomSteps = null;
+  const session = scanSession;
+  scanSession = null;
+  if (session) {
+    clearInterval(session.timer);
+    session.stream?.getTracks().forEach(track => track.stop());
     const video = document.getElementById('scanVideo');
     if (video) video.srcObject = null;
     document.getElementById('scanZoomBtn').style.display = 'none';
@@ -1161,8 +1220,6 @@ function finishResult() {
 }
 
 async function onScanOk(decodedText) {
-  if (!scanActive) return; // stop 尚未完成时可能连续回调，防重复推送
-  scanActive = false;
   stopScanner();
   const p = parseQrContent(decodedText);
   if (!p.data) return showScanFail('未能解析签到二维码：' + decodedText.slice(0, 40));
